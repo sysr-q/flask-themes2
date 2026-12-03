@@ -70,6 +70,17 @@ class TestThemeObject:
         plain = flask_themes2.Theme(path)
         assert plain.license_text.strip() == "The license."
 
+    def test_license_text_replaces_undecodable_bytes(self, tmp_path):
+        path = make_theme(tmp_path, "legacy", "")
+        (path / "license.txt").write_bytes(b"Caf\xe9")
+        assert flask_themes2.Theme(path).license_text == "Caf�"
+
+    def test_null_options(self, tmp_path):
+        path = make_theme(tmp_path, "nulled", "")
+        info = json.loads((path / "info.json").read_text())
+        (path / "info.json").write_text(json.dumps(info | {"options": None}))
+        assert flask_themes2.Theme(path).options == {}
+
 
 class TestLoaders:
     def test_theme_loader_is_importable(self):
@@ -102,6 +113,37 @@ class TestLoaders:
         app.config["THEME_PATHS"] = [os.path.join(TESTS, "morethemes")]
         themes = list(flask_themes2.theme_paths_loader(app))
         assert themes[0].identifier == "cool"
+
+    @pytest.mark.parametrize("separator", sorted({";", os.pathsep}))
+    def test_theme_paths_loader_splits_strings(self, separator):
+        app = Flask(__name__)
+        app.config["THEME_PATHS"] = separator.join(
+            [os.path.join(TESTS, "morethemes"), os.path.join(TESTS, "themes")]
+        )
+        themes = flask_themes2.theme_paths_loader(app)
+        assert sorted(t.identifier for t in themes) == [
+            "cool",
+            "cool",
+            "notthis",
+            "plain",
+        ]
+
+    def test_theme_paths_loader_ignores_empty_segments(self):
+        app = Flask(__name__)
+        app.config["THEME_PATHS"] = ""
+        assert list(flask_themes2.theme_paths_loader(app)) == []
+        app.config["THEME_PATHS"] = os.path.join(TESTS, "morethemes") + os.pathsep
+        themes = flask_themes2.theme_paths_loader(app)
+        assert [t.identifier for t in themes] == ["cool"]
+
+    def test_load_themes_from_skips_deeply_nested_info(self, tmp_path, caplog):
+        nested = make_theme(tmp_path, "nested", "")
+        (nested / "info.json").write_text("[" * 100000 + "]" * 100000)
+
+        with caplog.at_level(logging.WARNING, logger="flask_themes2"):
+            assert list(flask_themes2.load_themes_from(tmp_path)) == []
+
+        assert "RecursionError" in caplog.text
 
     def test_load_themes_from_warns_about_broken_themes(self, tmp_path, caplog):
         make_theme(tmp_path, "good", "")
@@ -155,6 +197,34 @@ class TestSetup:
 
         assert "_themes" in app.blueprints
         assert flask_themes2.get_theme_manager(app).app_identifier == "testing"
+
+    def test_init_themes_accepts_positional_arguments(self):
+        app = Flask(__name__)
+        with pytest.warns(DeprecationWarning, match="init_app"):
+            flask_themes2.Themes().init_themes(
+                app, [flask_themes2.packaged_themes_loader], "testing"
+            )
+
+        manager = flask_themes2.get_theme_manager(app)
+        assert manager.loaders == [flask_themes2.packaged_themes_loader]
+        assert manager.app_identifier == "testing"
+
+    def test_constructor_kwargs_are_defaults_for_init_app(self):
+        themes = flask_themes2.Themes(
+            app_identifier="testing", theme_url_prefix="/skins"
+        )
+        app = Flask(__name__)
+        app.config["THEME_PATHS"] = [os.path.join(TESTS, "morethemes")]
+        themes.init_app(app)
+        other = Flask(__name__)
+        themes.init_app(other, app_identifier="other")
+
+        assert flask_themes2.get_theme_manager(app).app_identifier == "testing"
+        assert flask_themes2.get_theme_manager(other).app_identifier == "other"
+        with app.test_request_context("/"):
+            assert flask_themes2.static_file_url("cool", "style.css") == (
+                "/skins/cool/style.css"
+            )
 
     def test_setup_themes_on_multiple_apps(self, tmp_path):
         (tmp_path / "cool").mkdir()
@@ -230,6 +300,16 @@ class TestThemeGetInfo:
         assert self.get_info(app, "path") == ""
         assert self.get_info(app, "jinja_loader") == ""
 
+    def test_license_text_options_and_info_are_exposed(self, tmp_path):
+        app = self.make_app(tmp_path)
+        (tmp_path / "info" / "license.txt").write_text("The license.")
+        assert self.get_info(app, "license_text") == "The license."
+        template = app.jinja_env.from_string(
+            "{{ theme_get_info('options').accent }} {{ theme_get_info('info').author }}"
+        )
+        with app.test_request_context("/"):
+            assert template.render(_theme="info") == "blue Tests"
+
 
 class TestStatic:
     def test_static_file_url(self):
@@ -302,6 +382,7 @@ class TestStatic:
         (shared / "partial" / "own.css").write_text("")
         app_static = tmp_path / "static"
         app_static.mkdir()
+        (app_static / "shared.css").write_text("")
         app = Flask(__name__, static_folder=str(app_static))
         app.config["THEME_PATHS"] = [str(tmp_path / "themes")]
         flask_themes2.Themes(app, app_identifier="testing", static_folder=str(shared))
@@ -315,6 +396,7 @@ class TestStatic:
         theme_path = make_theme(tmp_path, "partial", "")
         app_static = tmp_path / "static"
         app_static.mkdir()
+        (app_static / "late.css").write_text("")
         app = Flask(__name__, static_folder=str(app_static))
         app.config["THEME_PATHS"] = [str(tmp_path)]
         flask_themes2.Themes(app, app_identifier="testing")
@@ -337,6 +419,7 @@ class TestStatic:
         )
         app_static = tmp_path / "static"
         app_static.mkdir()
+        (app_static / "shared.css").write_text("")
         app = Flask(__name__, static_folder=str(app_static))
         app.config["THEME_PATHS"] = [str(tmp_path)]
         flask_themes2.Themes(app, app_identifier="testing")
@@ -345,6 +428,49 @@ class TestStatic:
             assert flask_themes2.render_theme_template("partial", "hello.html") == (
                 "/static/shared.css /_themes/partial/shared.css"
             )
+
+    def test_static_file_url_keeps_theme_url_without_app_file(self, tmp_path):
+        theme_path = make_theme(tmp_path, "partial", "")
+        (theme_path / "static" / "img").mkdir()
+        app_static = tmp_path / "static"
+        (app_static / "img").mkdir(parents=True)
+        app = Flask(__name__, static_folder=str(app_static))
+        app.config["THEME_PATHS"] = [str(tmp_path)]
+        flask_themes2.Themes(app, app_identifier="testing")
+
+        with app.test_request_context("/"):
+            url = flask_themes2.static_file_url
+            assert url("partial", "missing.css") == "/_themes/partial/missing.css"
+            assert url("partial", "img/") == "/_themes/partial/img/"
+            (theme_path / "static" / "missing.css").write_text("")
+            assert url("partial", "missing.css") == "/_themes/partial/missing.css"
+
+    def test_static_file_url_accepts_url_for_external(self):
+        app = Flask(__name__)
+        app.config["THEME_PATHS"] = [os.path.join(TESTS, "morethemes")]
+        flask_themes2.Themes(app, app_identifier="testing")
+
+        with app.test_request_context("/"):
+            url = flask_themes2.static_file_url("cool", "style.css", _external=True)
+            assert url == "http://localhost/_themes/cool/style.css"
+
+    def test_relative_static_folder_is_resolved_against_app_root(self, tmp_path):
+        make_theme(tmp_path / "themes", "partial", "")
+        collected = tmp_path / "collected" / "partial"
+        collected.mkdir(parents=True)
+        (collected / "own.css").write_text("")
+        app = Flask(__name__, root_path=str(tmp_path))
+        flask_themes2.Themes(app, app_identifier="testing", static_folder="collected")
+
+        manager = flask_themes2.get_theme_manager(app)
+        assert manager.static_folder == str(tmp_path / "collected")
+        with app.test_request_context("/"):
+            assert flask_themes2.static_file_url("partial", "own.css") == (
+                "/static/_themes/partial/own.css"
+            )
+        response = app.test_client().get("/static/_themes/partial/own.css")
+        assert response.status_code == 200
+        response.close()
 
 
 class TestTemplates:
@@ -415,6 +541,19 @@ class TestTemplates:
             assert render() == "Before"
             flask_themes2.get_theme_manager(app).refresh()
             assert render() == "After"
+
+    def test_template_lookup_uses_the_managers_app(self, tmp_path):
+        themed = Flask(__name__)
+        themed.config["THEME_PATHS"] = [os.path.join(TESTS, "morethemes")]
+        flask_themes2.Themes(themed, app_identifier="testing")
+        other = Flask(__name__, root_path=str(tmp_path))
+        flask_themes2.Themes(other, app_identifier="testing")
+        manager = flask_themes2.get_theme_manager(themed)
+
+        assert manager.get_template("cool", "hello.html") == "_themes/cool/hello.html"
+        manager.refresh()
+        with other.app_context():
+            assert manager.template_exists("_themes/cool/hello.html")
 
     def test_resolve_template(self):
         app = Flask(__name__)

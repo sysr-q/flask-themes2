@@ -101,6 +101,9 @@ THEME_INFO_ATTRIBUTES = frozenset(
         "preview",
         "doctype",
         "version",
+        "options",
+        "info",
+        "license_text",
     }
 )
 
@@ -182,11 +185,13 @@ def static_file_url(
                      `False`.
     :param fallback: Whether to return the URL of the application's static
                      file of the same name when the theme does not have the
-                     file. Defaults to `True`.
+                     file and the application does. Defaults to `True`.
     :param values: Extra values passed on to `~flask.url_for`. Values the
                    static endpoint does not use become query arguments, which
-                   makes cache busting like ``v=3`` possible.
+                   makes cache busting like ``v=3`` possible. ``_external``
+                   is accepted as an alias of `external`.
     """
+    external = values.pop("_external", external)
     if isinstance(theme, Theme):
         theme = theme.identifier
 
@@ -196,8 +201,8 @@ def static_file_url(
 
     if (
         fallback
-        and current_app.has_static_folder
         and not manager.static_exists(theme, filename)
+        and manager._app_static_exists(filename)
     ):
         return url_for("static", filename=filename, _external=external, **values)
 
@@ -335,7 +340,7 @@ def load_themes_from(path: str | os.PathLike[str]) -> Iterator[Theme]:
             continue
         try:
             t = Theme(theme_path)
-        except (OSError, ValueError, KeyError, TypeError) as e:
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as e:
             _logger.warning(
                 "Skipping theme %s: cannot read info.json (%s: %s)",
                 theme_path,
@@ -371,13 +376,14 @@ def theme_paths_loader(app: Flask) -> Iterable[Theme]:
     """
     This checks the app's `THEME_PATHS` configuration variable to find
     directories that contain themes. It is a list of paths, or a single
-    string of paths separated by `os.pathsep`. The theme's identifier must
-    match the name of its directory.
+    string of paths separated by `os.pathsep` or ``;``. The theme's
+    identifier must match the name of its directory.
     """
     theme_paths: Iterable[str | os.PathLike[str]] = app.config.get("THEME_PATHS", ())
 
     if isinstance(theme_paths, str):
-        theme_paths = [p.strip() for p in theme_paths.split(os.pathsep)]
+        parts = (p.strip() for p in re.split(f"[;{os.pathsep}]", theme_paths))
+        theme_paths = [p for p in parts if p]
     return starchain(load_themes_from(path) for path in theme_paths)
 
 
@@ -387,8 +393,9 @@ class ThemeTemplateLoader(BaseLoader):
     loaded themes.
     """
 
-    def __init__(self, as_blueprint: bool = False) -> None:
+    def __init__(self, as_blueprint: bool = False, app: Flask | None = None) -> None:
         self.as_blueprint = as_blueprint
+        self.app = app
         BaseLoader.__init__(self)
 
     def get_source(
@@ -398,7 +405,7 @@ class ThemeTemplateLoader(BaseLoader):
             template = template[8:]
         try:
             themename, templatename = template.split("/", 1)
-            theme = get_theme_manager().themes[themename]
+            theme = get_theme_manager(self.app).themes[themename]
         except (ValueError, KeyError):
             raise TemplateNotFound(template) from None
         try:
@@ -409,7 +416,7 @@ class ThemeTemplateLoader(BaseLoader):
     def list_templates(self) -> list[str]:
         res: list[str] = []
         fmt = "_themes/%s/%s"
-        for ident, theme in get_theme_manager().themes.items():
+        for ident, theme in get_theme_manager(self.app).themes.items():
             res.extend((fmt % (ident, t)) for t in theme.jinja_loader.list_templates())
         return res
 
@@ -418,9 +425,13 @@ class ThemeTemplateLoader(BaseLoader):
 
 
 class _ThemesBlueprint(Blueprint):
+    def __init__(self, themes_app: Flask, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.themes_app = themes_app
+
     @cached_property
     def jinja_loader(self) -> BaseLoader | None:
-        return ThemeTemplateLoader(True)
+        return ThemeTemplateLoader(True, self.themes_app)
 
 
 class Themes:
@@ -439,8 +450,10 @@ class Themes:
         making it super easy.
 
         :param app: the `~flask.Flask` instance to setup themes for.
-        :param kwargs: keyword args to pass through to `init_app`
+        :param kwargs: keyword args to pass through to `init_app`. They are
+                       kept as defaults for later `init_app` calls.
         """
+        self._init_kwargs = kwargs
         if app is not None:
             self.init_app(app, **kwargs)
 
@@ -450,7 +463,7 @@ class Themes:
         loaders: Iterable[ThemeLoader] | None = None,
         app_identifier: str | None = None,
         manager_cls: type[ThemeManager] | None = None,
-        theme_url_prefix: str = "/_themes",
+        theme_url_prefix: str | None = None,
         static_folder: str | None = None,
     ) -> None:
         """This sets up the theme infrastructure by adding a `ThemeManager`
@@ -466,12 +479,30 @@ class Themes:
                             in here.
         :param theme_url_prefix: The prefix to use for the URLs on the themes
                                  module. (Defaults to ``/_themes``.)
+        :param static_folder: A single folder that holds the static files of
+                              all themes as ``<identifier>/<filename>``. It
+                              is served instead of each theme's own
+                              ``static`` folder. A relative path is resolved
+                              against the app's root path.
         """
+        defaults = self._init_kwargs
+        if loaders is None:
+            loaders = defaults.get("loaders")
+        if app_identifier is None:
+            app_identifier = defaults.get("app_identifier")
         if app_identifier is None:
             app_identifier = app.import_name
         if manager_cls is None:
+            manager_cls = defaults.get("manager_cls")
+        if manager_cls is None:
             manager_cls = ThemeManager
-        manager_cls(app, app_identifier, loaders=loaders, static_folder=static_folder)
+        if theme_url_prefix is None:
+            theme_url_prefix = defaults.get("theme_url_prefix", "/_themes")
+        if static_folder is None:
+            static_folder = defaults.get("static_folder")
+        manager = manager_cls(
+            app, app_identifier, loaders=loaders, static_folder=static_folder
+        )
 
         app.add_template_global(global_theme_template, "theme")
         app.add_template_global(global_theme_static, "theme_static")
@@ -479,16 +510,17 @@ class Themes:
 
         # A blueprint can only be configured before its first registration,
         # so every app gets its own instead of sharing a module-level one.
-        if static_folder:
+        if manager.static_folder:
             themes_blueprint = _ThemesBlueprint(
+                app,
                 "_themes",
                 __name__,
-                static_folder=static_folder,
+                static_folder=manager.static_folder,
                 static_url_path=f"{app.static_url_path or ''}{theme_url_prefix}",
             )
         else:
             themes_blueprint = _ThemesBlueprint(
-                "_themes", __name__, url_prefix=theme_url_prefix
+                app, "_themes", __name__, url_prefix=theme_url_prefix
             )
             themes_blueprint.add_url_rule(
                 "/<themeid>/<path:filename>", "static", view_func=static
@@ -496,14 +528,14 @@ class Themes:
 
         app.register_blueprint(themes_blueprint)
 
-    def init_themes(self, app: Flask, **kwargs: Any) -> None:
+    def init_themes(self, app: Flask, *args: Any, **kwargs: Any) -> None:
         """Deprecated alias of `init_app`."""
         warnings.warn(
             "Themes.init_themes is deprecated, use Themes.init_app instead.",
             DeprecationWarning,
             stacklevel=2,
         )
-        self.init_app(app, **kwargs)
+        self.init_app(app, *args, **kwargs)
 
 
 class ThemeManager:
@@ -536,11 +568,14 @@ class ThemeManager:
     ) -> None:
         self.bind_app(app)
         self.app_identifier = app_identifier
-        self.static_folder = static_folder
+        self.static_folder = (
+            os.path.join(app.root_path, static_folder) if static_folder else None
+        )
 
         self._themes: dict[str, Theme] | None = None
         self._template_exists_cache: dict[str, bool] = {}
         self._static_exists_cache: dict[tuple[str, str], bool] = {}
+        self._app_static_exists_cache: dict[str, bool] = {}
 
         #: This is a list of the loaders that will be used to load the themes.
         self.loaders: list[ThemeLoader] = []
@@ -603,6 +638,7 @@ class ThemeManager:
         self._themes = self._load_themes()
         self._template_exists_cache.clear()
         self._static_exists_cache.clear()
+        self._app_static_exists_cache.clear()
         jinja_cache = self.app.jinja_env.cache
         if jinja_cache is not None:
             jinja_cache.clear()
@@ -671,6 +707,23 @@ class ThemeManager:
             path = safe_join(self.static_folder, theme, filename)
         else:
             path = safe_join(self.themes[theme].static_path, filename)
+        return path is not None and os.path.isfile(path)
+
+    def _app_static_exists(self, filename: str) -> bool:
+        if self.app.jinja_env.auto_reload:
+            return self._app_static_file_exists(filename)
+        cache = self._app_static_exists_cache
+        try:
+            return cache[filename]
+        except KeyError:
+            exists = cache[filename] = self._app_static_file_exists(filename)
+            return exists
+
+    def _app_static_file_exists(self, filename: str) -> bool:
+        static_folder = self.app.static_folder
+        if static_folder is None:
+            return False
+        path = safe_join(static_folder, filename)
         return path is not None and os.path.isfile(path)
 
     def _load_themes(self) -> dict[str, Theme]:
@@ -759,7 +812,7 @@ class Theme:
 
         #: Any additional options. These are entirely application-specific,
         #: and may determine other aspects of the application's behavior.
-        self.options: dict[str, Any] = i.get("options", {})
+        self.options: dict[str, Any] = i.get("options") or {}
 
     def __repr__(self) -> str:
         return f"<Theme {self.identifier!r} path={self.path!r}>"
@@ -787,7 +840,7 @@ class Theme:
         """
         lt_path = os.path.join(self.path, "license.txt")
         if os.path.exists(lt_path):
-            with open(lt_path, encoding="utf-8") as fd:
+            with open(lt_path, encoding="utf-8", errors="replace") as fd:
                 return fd.read()
         else:
             return None
