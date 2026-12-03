@@ -136,9 +136,15 @@ class TestLoaders:
         themes = flask_themes2.theme_paths_loader(app)
         assert [t.identifier for t in themes] == ["cool"]
 
-    def test_load_themes_from_skips_deeply_nested_info(self, tmp_path, caplog):
-        nested = make_theme(tmp_path, "nested", "")
-        (nested / "info.json").write_text("[" * 100000 + "]" * 100000)
+    def test_load_themes_from_skips_deeply_nested_info(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        make_theme(tmp_path, "nested", "")
+
+        def overflowing_load(fd):
+            raise RecursionError("maximum recursion depth exceeded")
+
+        monkeypatch.setattr(flask_themes2.json, "load", overflowing_load)
 
         with caplog.at_level(logging.WARNING, logger="flask_themes2"):
             assert list(flask_themes2.load_themes_from(tmp_path)) == []
