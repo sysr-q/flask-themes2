@@ -49,7 +49,6 @@ from jinja2 import pass_context
 from jinja2 import TemplateNotFound
 from jinja2.loaders import BaseLoader
 from jinja2.loaders import FileSystemLoader
-from werkzeug.security import safe_join
 from werkzeug.utils import cached_property
 
 if TYPE_CHECKING:
@@ -151,11 +150,10 @@ def global_theme_static(
     ctx: Context,
     filename: str,
     external: bool = False,
-    fallback: bool = True,
     **values: Any,
 ) -> str:
     theme = active_theme(ctx)
-    return static_file_url(theme, filename, external, fallback, **values)
+    return static_file_url(theme, filename, external, **values)
 
 
 @pass_context
@@ -173,7 +171,6 @@ def static_file_url(
     theme: Theme | str,
     filename: str,
     external: bool = False,
-    fallback: bool = True,
     **values: Any,
 ) -> str:
     """
@@ -183,9 +180,6 @@ def static_file_url(
     :param filename: The name of the file.
     :param external: Whether the link should be external or not. Defaults to
                      `False`.
-    :param fallback: Whether to return the URL of the application's static
-                     file of the same name when the theme does not have the
-                     file and the application does. Defaults to `True`.
     :param values: Extra values passed on to `~flask.url_for`. Values the
                    static endpoint does not use become query arguments, which
                    makes cache busting like ``v=3`` possible. ``_external``
@@ -195,18 +189,10 @@ def static_file_url(
     if isinstance(theme, Theme):
         theme = theme.identifier
 
-    manager = get_theme_manager()
     # raises KeyError if the theme is not loaded
     get_theme(theme)
 
-    if (
-        fallback
-        and not manager.static_exists(theme, filename)
-        and manager._app_static_exists(filename)
-    ):
-        return url_for("static", filename=filename, _external=external, **values)
-
-    if manager.static_folder:
+    if get_theme_manager().static_folder:
         return url_for(
             "_themes.static",
             filename=theme + "/" + filename,
@@ -450,10 +436,8 @@ class Themes:
         making it super easy.
 
         :param app: the `~flask.Flask` instance to setup themes for.
-        :param kwargs: keyword args to pass through to `init_app`. They are
-                       kept as defaults for later `init_app` calls.
+        :param kwargs: keyword args to pass through to `init_app`
         """
-        self._init_kwargs = kwargs
         if app is not None:
             self.init_app(app, **kwargs)
 
@@ -463,7 +447,7 @@ class Themes:
         loaders: Iterable[ThemeLoader] | None = None,
         app_identifier: str | None = None,
         manager_cls: type[ThemeManager] | None = None,
-        theme_url_prefix: str | None = None,
+        theme_url_prefix: str = "/_themes",
         static_folder: str | None = None,
     ) -> None:
         """This sets up the theme infrastructure by adding a `ThemeManager`
@@ -485,21 +469,10 @@ class Themes:
                               ``static`` folder. A relative path is resolved
                               against the app's root path.
         """
-        defaults = self._init_kwargs
-        if loaders is None:
-            loaders = defaults.get("loaders")
-        if app_identifier is None:
-            app_identifier = defaults.get("app_identifier")
         if app_identifier is None:
             app_identifier = app.import_name
         if manager_cls is None:
-            manager_cls = defaults.get("manager_cls")
-        if manager_cls is None:
             manager_cls = ThemeManager
-        if theme_url_prefix is None:
-            theme_url_prefix = defaults.get("theme_url_prefix", "/_themes")
-        if static_folder is None:
-            static_folder = defaults.get("static_folder")
         manager = manager_cls(
             app, app_identifier, loaders=loaders, static_folder=static_folder
         )
@@ -574,8 +547,6 @@ class ThemeManager:
 
         self._themes: dict[str, Theme] | None = None
         self._template_exists_cache: dict[str, bool] = {}
-        self._static_exists_cache: dict[tuple[str, str], bool] = {}
-        self._app_static_exists_cache: dict[str, bool] = {}
 
         #: This is a list of the loaders that will be used to load the themes.
         self.loaders: list[ThemeLoader] = []
@@ -637,8 +608,6 @@ class ThemeManager:
         """
         self._themes = self._load_themes()
         self._template_exists_cache.clear()
-        self._static_exists_cache.clear()
-        self._app_static_exists_cache.clear()
         jinja_cache = self.app.jinja_env.cache
         if jinja_cache is not None:
             jinja_cache.clear()
@@ -678,53 +647,6 @@ class ThemeManager:
         if self.template_exists(themed_name):
             return themed_name
         return template_name
-
-    def static_exists(self, theme: Theme | str, filename: str) -> bool:
-        """
-        This checks whether the given theme ships ``filename`` in its static
-        files. Lookups are cached like those of `template_exists`: bypassed
-        while the Jinja environment has ``auto_reload`` enabled and cleared
-        by `refresh`.
-
-        :param theme: Either the identifier of the theme or a `Theme`.
-        :param filename: The static file's name, relative to the theme's
-                         static folder.
-        """
-        if isinstance(theme, Theme):
-            theme = theme.identifier
-        if self.app.jinja_env.auto_reload:
-            return self._static_file_exists(theme, filename)
-        cache = self._static_exists_cache
-        key = (theme, filename)
-        try:
-            return cache[key]
-        except KeyError:
-            exists = cache[key] = self._static_file_exists(theme, filename)
-            return exists
-
-    def _static_file_exists(self, theme: str, filename: str) -> bool:
-        if self.static_folder:
-            path = safe_join(self.static_folder, theme, filename)
-        else:
-            path = safe_join(self.themes[theme].static_path, filename)
-        return path is not None and os.path.isfile(path)
-
-    def _app_static_exists(self, filename: str) -> bool:
-        if self.app.jinja_env.auto_reload:
-            return self._app_static_file_exists(filename)
-        cache = self._app_static_exists_cache
-        try:
-            return cache[filename]
-        except KeyError:
-            exists = cache[filename] = self._app_static_file_exists(filename)
-            return exists
-
-    def _app_static_file_exists(self, filename: str) -> bool:
-        static_folder = self.app.static_folder
-        if static_folder is None:
-            return False
-        path = safe_join(static_folder, filename)
-        return path is not None and os.path.isfile(path)
 
     def _load_themes(self) -> dict[str, Theme]:
         themes: dict[str, Theme] = {}

@@ -77,15 +77,6 @@ function:
 
     <link rel=stylesheet href="{{ theme_static('style.css') }}">
 
-If the theme does not have the file, this returns the URL of the
-application's static file with the same name instead, so a theme only has to
-ship the files it changes. Pass ``fallback=false`` to always get the theme's
-own URL:
-
-.. sourcecode:: html+jinja
-
-    <link rel=stylesheet href="{{ theme_static('style.css', fallback=false) }}">
-
 Any other keyword arguments are passed on to `~flask.url_for`, so you can
 append a cache buster:
 
@@ -264,8 +255,7 @@ Rendering Templates
 Once you have the themes set up, you can call in to the theme machinery with
 `render_theme_template`. It works like `render_template`, but takes a ``theme``
 parameter before the template name. Also, `static_file_url` will generate a
-URL to the given static file, falling back to the application's static file
-when the theme does not have it.
+URL to the given static file.
 
 When you call `render_theme_template`, it sets the "active template" to the
 given theme, even if you have to fall back to rendering the application's
@@ -284,12 +274,11 @@ templates can use those building blocks to form the more complicated pages.
 Whether a theme provides a template is looked up with `template_exists` and
 the result is cached per application, because Jinja2 only caches templates it
 found and every miss would otherwise walk the loaders of the application and
-all of its blueprints. Static file lookups (`ThemeManager.static_exists`) are
-cached the same way. Both caches are bypassed while the Jinja2 environment
-has ``auto_reload`` enabled (for example in debug mode), so new overrides are
+all of its blueprints. The cache is bypassed while the Jinja2 environment has
+``auto_reload`` enabled (for example in debug mode), so new overrides are
 picked up as you add them. In production, call `ThemeManager.refresh` after
 installing or editing a theme: it reloads the themes and clears the lookup
-caches and Jinja2's compiled template cache.
+cache and Jinja2's compiled template cache.
 
 
 Selecting Themes

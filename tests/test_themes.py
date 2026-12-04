@@ -215,26 +215,7 @@ class TestSetup:
         assert manager.loaders == [flask_themes2.packaged_themes_loader]
         assert manager.app_identifier == "testing"
 
-    def test_constructor_kwargs_are_defaults_for_init_app(self):
-        themes = flask_themes2.Themes(
-            app_identifier="testing", theme_url_prefix="/skins"
-        )
-        app = Flask(__name__)
-        app.config["THEME_PATHS"] = [os.path.join(TESTS, "morethemes")]
-        themes.init_app(app)
-        other = Flask(__name__)
-        themes.init_app(other, app_identifier="other")
-
-        assert flask_themes2.get_theme_manager(app).app_identifier == "testing"
-        assert flask_themes2.get_theme_manager(other).app_identifier == "other"
-        with app.test_request_context("/"):
-            assert flask_themes2.static_file_url("cool", "style.css") == (
-                "/skins/cool/style.css"
-            )
-
     def test_setup_themes_on_multiple_apps(self, tmp_path):
-        (tmp_path / "cool").mkdir()
-        (tmp_path / "cool" / "style.css").write_text("")
         first = Flask(__name__)
         first.config["THEME_PATHS"] = [os.path.join(TESTS, "morethemes")]
         flask_themes2.Themes(first, app_identifier="testing")
@@ -338,20 +319,6 @@ class TestStatic:
             genurl = url_for("_themes.static", themeid="cool", filename="style.css")
             assert url == f"{genurl}?v=3"
 
-    def test_static_file_url_passes_values_when_falling_back(self, tmp_path):
-        theme_path = make_theme(tmp_path, "partial", "")
-        (theme_path / "static" / "own.css").write_text("")
-        static_folder = tmp_path / "static"
-        static_folder.mkdir()
-        (static_folder / "app.css").write_text("")
-        app = Flask(__name__, static_folder=str(static_folder))
-        app.config["THEME_PATHS"] = [str(tmp_path)]
-        flask_themes2.Themes(app, app_identifier="testing")
-
-        with app.test_request_context("/"):
-            url = flask_themes2.static_file_url("partial", "app.css", v=3)
-            assert url == url_for("static", filename="app.css", v=3)
-
     def test_theme_static_global_passes_values_to_url_for(self):
         app = Flask(__name__)
         app.config["THEME_PATHS"] = [os.path.join(TESTS, "morethemes")]
@@ -363,93 +330,15 @@ class TestStatic:
             ).render(_theme="cool")
             assert url == flask_themes2.static_file_url("cool", "style.css", v=3)
 
-    def test_static_file_url_falls_back_to_app_static(self, tmp_path):
-        theme_path = make_theme(tmp_path, "partial", "")
-        (theme_path / "static" / "own.css").write_text("")
-        app_static = tmp_path / "static"
-        app_static.mkdir()
-        (app_static / "shared.css").write_text("")
-        app = Flask(__name__, static_folder=str(app_static))
-        app.config["THEME_PATHS"] = [str(tmp_path)]
+    def test_static_file_url_does_not_check_the_disk(self):
+        app = Flask(__name__)
+        app.config["THEME_PATHS"] = [os.path.join(TESTS, "morethemes")]
         flask_themes2.Themes(app, app_identifier="testing")
 
         with app.test_request_context("/"):
             url = flask_themes2.static_file_url
-            assert url("partial", "own.css") == "/_themes/partial/own.css"
-            assert url("partial", "shared.css") == "/static/shared.css"
-            assert url("partial", "shared.css", fallback=False) == (
-                "/_themes/partial/shared.css"
-            )
-
-    def test_static_file_url_falls_back_with_static_folder(self, tmp_path):
-        make_theme(tmp_path / "themes", "partial", "")
-        shared = tmp_path / "shared"
-        (shared / "partial").mkdir(parents=True)
-        (shared / "partial" / "own.css").write_text("")
-        app_static = tmp_path / "static"
-        app_static.mkdir()
-        (app_static / "shared.css").write_text("")
-        app = Flask(__name__, static_folder=str(app_static))
-        app.config["THEME_PATHS"] = [str(tmp_path / "themes")]
-        flask_themes2.Themes(app, app_identifier="testing", static_folder=str(shared))
-
-        with app.test_request_context("/"):
-            url = flask_themes2.static_file_url
-            assert url("partial", "own.css") == "/static/_themes/partial/own.css"
-            assert url("partial", "shared.css") == "/static/shared.css"
-
-    def test_static_exists_caches_lookups(self, tmp_path):
-        theme_path = make_theme(tmp_path, "partial", "")
-        app_static = tmp_path / "static"
-        app_static.mkdir()
-        (app_static / "late.css").write_text("")
-        app = Flask(__name__, static_folder=str(app_static))
-        app.config["THEME_PATHS"] = [str(tmp_path)]
-        flask_themes2.Themes(app, app_identifier="testing")
-
-        with app.test_request_context("/"):
-            assert not app.jinja_env.auto_reload
-            url = flask_themes2.static_file_url
-            assert url("partial", "late.css") == "/static/late.css"
-            (theme_path / "static" / "late.css").write_text("")
-            assert url("partial", "late.css") == "/static/late.css"
-            flask_themes2.get_theme_manager(app).refresh()
-            assert url("partial", "late.css") == "/_themes/partial/late.css"
-
-    def test_theme_static_global_falls_back(self, tmp_path):
-        make_theme(
-            tmp_path,
-            "partial",
-            "{{ theme_static('shared.css') }} "
-            "{{ theme_static('shared.css', fallback=false) }}",
-        )
-        app_static = tmp_path / "static"
-        app_static.mkdir()
-        (app_static / "shared.css").write_text("")
-        app = Flask(__name__, static_folder=str(app_static))
-        app.config["THEME_PATHS"] = [str(tmp_path)]
-        flask_themes2.Themes(app, app_identifier="testing")
-
-        with app.test_request_context("/"):
-            assert flask_themes2.render_theme_template("partial", "hello.html") == (
-                "/static/shared.css /_themes/partial/shared.css"
-            )
-
-    def test_static_file_url_keeps_theme_url_without_app_file(self, tmp_path):
-        theme_path = make_theme(tmp_path, "partial", "")
-        (theme_path / "static" / "img").mkdir()
-        app_static = tmp_path / "static"
-        (app_static / "img").mkdir(parents=True)
-        app = Flask(__name__, static_folder=str(app_static))
-        app.config["THEME_PATHS"] = [str(tmp_path)]
-        flask_themes2.Themes(app, app_identifier="testing")
-
-        with app.test_request_context("/"):
-            url = flask_themes2.static_file_url
-            assert url("partial", "missing.css") == "/_themes/partial/missing.css"
-            assert url("partial", "img/") == "/_themes/partial/img/"
-            (theme_path / "static" / "missing.css").write_text("")
-            assert url("partial", "missing.css") == "/_themes/partial/missing.css"
+            assert url("cool", "missing.css") == "/_themes/cool/missing.css"
+            assert url("cool", "img/") == "/_themes/cool/img/"
 
     def test_static_file_url_accepts_url_for_external(self):
         app = Flask(__name__)
