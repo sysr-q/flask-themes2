@@ -118,6 +118,7 @@ exclude_also = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = ["-p", "no:asyncio"]
 filterwarnings = [
     "error",
 ]
